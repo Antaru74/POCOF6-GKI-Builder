@@ -64,7 +64,22 @@ jobs:
       - name: Clone Latest Google ACK android14-6.1
         run: |
           set -euo pipefail
-          git clone --depth 1 -b android14-6.1 "https://android.googlesource.com/kernel/common" "${KERNEL_DIR}"
+          # googlesource sering memutus HTTP/2 di tengah clone (curl 92 INTERNAL_ERROR):
+          # pakai HTTP/1.1 dan ulangi sampai 5 kali
+          ok=0
+          for i in 1 2 3 4 5; do
+            rm -rf "${KERNEL_DIR}"
+            if git -c http.version=HTTP/1.1 -c http.postBuffer=524288000 \
+                 -c http.lowSpeedLimit=0 -c http.lowSpeedTime=999999 \
+                 clone --depth 1 --single-branch --no-tags -b android14-6.1 \
+                 "https://android.googlesource.com/kernel/common" "${KERNEL_DIR}"; then
+              ok=1
+              break
+            fi
+            echo "Clone gagal (percobaan ${i}/5), ulangi..."
+            sleep $((i * 15))
+          done
+          [ "${ok}" = "1" ] || { echo "::error::clone gagal setelah 5 percobaan"; exit 1; }
           cd "${KERNEL_DIR}"
           echo "Latest commit: $(git rev-parse --short HEAD)"
           echo "Kernel Version: $(make kernelversion)"
