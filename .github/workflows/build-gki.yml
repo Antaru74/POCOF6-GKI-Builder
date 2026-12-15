@@ -1,0 +1,131 @@
+name: Build Pure GKI 6.1 (kABI-Safe for Peridot)
+
+on:
+  workflow_dispatch: # Memungkinkan trigger manual dari tab Actions
+  schedule:
+    - cron: '0 0 * * 0' # Opsional: Build otomatis setiap minggu (Minggu tengah malam)
+
+jobs:
+  build-gki:
+    name: Build GKI 6.1 from Google Source
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      - name: Checkout Builder Repo
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            build-essential \
+            zstd \
+            libelf-dev \
+            curl \
+            git
+
+      - name: Clone Official Google GKI 6.1
+        run: |
+          echo "📥 Cloning official Google android14-6.1 branch..."
+          # Shallow clone untuk menghemat waktu dan ruang
+          git clone --depth 1 --branch android14-6.1 https://android.googlesource.com/kernel/common kernel-common
+          cd kernel-common
+
+      - name: Inject kABI-Safe Config Fragment (Heredoc)
+        run: |
+          cd kernel-common
+          mkdir -p configs
+          
+          # Membuat fragment config yang aman untuk Poco F6 (peridot)
+          cat << 'EOF' > configs/peridot_kabi_safe.fragment
+          # ==========================================
+          # Peridot kABI-Safe Fragment (Flavenz Style)
+          # ==========================================
+          
+          # 1. Enable Safe Namespace & Container Support (Droidspaces/Magisk safe)
+          CONFIG_SYSVIPC=y
+          CONFIG_PID_NS=y
+          CONFIG_IPC_NS=y
+          CONFIG_USER_NS=y
+          CONFIG_NET_NS=y
+          CONFIG_UTS_NS=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_TMPFS_XATTR=y
+          
+          # 2. Enable ThinLTO & Symbols (Optimization & Debugging)
+          CONFIG_LTO=y
+          CONFIG_LTO_CLANG=y
+          CONFIG_LTO_CLANG_THIN=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          
+          # 3. HARD-BLOCKED: Prevent kABI breakage & Bootloops on SM8635
+          # Mengubah layout ini akan merusak kompatibilitas dengan vendor_dlkm Xiaomi
+          # CONFIG_CFS_BANDWIDTH is not set
+          # CONFIG_CGROUP_PIDS is not set
+          # CONFIG_CGROUP_DEVICE is not set
+          # CONFIG_BRIDGE_NETFILTER is not set
+          # CONFIG_NF_TABLES is not set
+          EOF
+          echo "✅ kABI-safe fragment created."
+
+      - name: Create Custom GKI Build Config Wrapper (Heredoc)
+        run: |
+          cd kernel-common
+          
+          # Membuat build config kustom yang mewarisi GKI standar
+          cat << 'EOF' > build.config.peridot.gki
+          # Inherit standard GKI aarch64 config
+          source common/build.config.gki.aarch64
+
+          # Inject our custom fragment after defconfig is generated
+          POST_DEFCONFIG_CMDS="check_defconfig && merge_peridot_fragment"
+
+          merge_peridot_fragment() {
+            echo "🔧 Merging peridot_kabi_safe.fragment into .config..."
+            ./scripts/kconfig/merge_config.sh -m -O ${OUT_DIR} ${OUT_DIR}/.config ${KERNEL_DIR}/configs/peridot_kabi_safe.fragment
+          }
+          EOF
+          echo "✅ Custom build config wrapper created."
+
+      - name: Build Kernel
+        run: |
+          cd kernel-common
+          echo "🚀 Starting Pure GKI 6.1 Build..."
+          # Menggunakan build script resmi Android untuk menjamin KMI & toolchain yang benar
+          BUILD_CONFIG=build.config.peridot.gki \
+          SKIP_MRPROPER=1 \
+          ./build/build.sh
+
+      - name: Verify Build Output
+        run: |
+          cd kernel-common
+          echo "📂 Checking build artifacts..."
+          ls -lh out/android14-6.1/dist/
+          
+          if [ ! -f out/android14-6.1/dist/Image.gz ]; then
+            echo "❌ Build failed: Image.gz not found!"
+            exit 1
+          fi
+          echo "✅ Build successful!"
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocoF6-PureGKI6.1-Image-${{ github.run_number }}
+          path: |
+            kernel-common/out/android14-6.1/dist/Image
+            kernel-common/out/android14-6.1/dist/Image.gz
+            kernel-common/out/android14-6.1/dist/System.map
+          retention-days: 30
+          compression-level: 9
