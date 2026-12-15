@@ -114,6 +114,9 @@ jobs:
           CONFIG_LTO_CLANG_THIN=y
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
+          # BTF dimatikan: butuh pahole (paket dwarves) dan tidak diperlukan untuk boot
+          # CONFIG_DEBUG_INFO_BTF is not set
+          # CONFIG_DEBUG_INFO_BTF_MODULES is not set
           FRAG_EOF
           echo "Fragment appended."
 
