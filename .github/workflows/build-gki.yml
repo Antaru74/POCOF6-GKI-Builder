@@ -10,12 +10,12 @@ jobs:
     name: Build Latest GKI 6.1 (Auto-Update)
     runs-on: ubuntu-22.04
     env:
-      NEUTRON_TAG:   "30062026"
-      NEUTRON_URL:   "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/30062026/neutron-clang-30062026.tar.zst"
-      NEUTRON_SHA256:"b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
-      CLANG_DIR:  "${{ github.workspace }}/clang"
+      NEUTRON_TAG: "30062026"
+      NEUTRON_URL: "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/30062026/neutron-clang-30062026.tar.zst"
+      NEUTRON_SHA256: "b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
+      CLANG_DIR: "${{ github.workspace }}/clang"
       KERNEL_DIR: "${{ github.workspace }}/common"
-      OUT_DIST:   "${{ github.workspace }}/dist"
+      OUT_DIST: "${{ github.workspace }}/dist"
 
     steps:
       - name: Install build dependencies
@@ -23,7 +23,7 @@ jobs:
           set -e
           sudo apt-get update
           sudo apt-get install -y git curl zstd tar bzip2 ca-certificates \
-            bc bison flex libssl-dev libelf-dev ccache patch
+            bc bison flex libssl-dev libelf-dev ccache patch python3
           mkdir -p "${OUT_DIST}"
 
       - name: Setup Neutron Clang 23
@@ -34,12 +34,13 @@ jobs:
           curl -fsSL --retry 3 -o clang.tar.zst "${NEUTRON_URL}"
           echo "${NEUTRON_SHA256}  clang.tar.zst" | sha256sum -c -
           tar -I zstd -xf clang.tar.zst && rm -f clang.tar.zst
-          # Auto-locate bin/ (Neutron bisa extract ke subfolder)
-          CB="$(find "${CLANG_DIR}" -type f -name clang | head -n1 | xargs -r dirname)"
-          if [ -z "${CB}" ]; then echo "clang tidak ditemukan"; ls -R "${CLANG_DIR}" | head -n 40; exit 1; fi
+          # Auto-locate bin/ (Neutron bisa extract ke subfolder; clang bisa berupa symlink)
+          CP="$(find "${CLANG_DIR}" -path '*/bin/clang' \( -type f -o -type l \) | sed -n 1p)"
+          if [ -z "${CP}" ]; then echo "clang tidak ditemukan"; ls -R "${CLANG_DIR}" | sed -n 1,40p; exit 1; fi
+          CB="$(dirname "${CP}")"
           echo "CLANG_BIN=${CB}" >> "${GITHUB_ENV}"
           echo "clang bin: ${CB}"
-          "${CB}/clang" --version | head -n 2
+          "${CB}/clang" --version | sed -n 1,2p
 
       - name: Clone Latest Google ACK android14-6.1
         run: |
@@ -49,7 +50,7 @@ jobs:
           echo "Latest commit: $(git rev-parse --short HEAD)"
           echo "Kernel Version: $(make kernelversion)"
 
-      - name: Inject kABI-safe fragment & SYSVIPC Patch (HEREDOC)
+      - name: Inject kABI-safe fragment & SYSVIPC Patch
         run: |
           set -uo pipefail
           cd "${KERNEL_DIR}"
@@ -93,36 +94,47 @@ jobs:
               'endif' >> scripts/Makefile.extrawarn
           fi
 
-          cat << 'PATCH_EOF' > /tmp/sysvipc_kabi.patch
-          --- a/include/linux/sched.h
-          +++ b/include/linux/sched.h
-          @@ -1074,8 +1074,8 @@ struct task_struct {
-             struct nameidata              *nameidata;
+          # Pindahkan sysvsem/sysvshm dari task_struct ke slot ANDROID_KABI_RESERVE 6-8
+          # (pakai Python, bukan patch, supaya tidak gagal karena tab/spasi atau nomor baris)
+          if python3 - <<'PY'
+          import re, sys
 
-           #ifdef CONFIG_SYSVIPC
-          -       struct sysv_sem                   sysvsem;
-          -       struct sysv_shm                   sysvshm;
-          +       // struct sysv_sem                 sysvsem;
-          +       // struct sysv_shm                 sysvshm;
-           #endif
-           #ifdef CONFIG_DETECT_HUNG_TASK
-             unsigned long                     last_switch_count;
-          @@ -1513,9 +1513,15 @@ struct task_struct {
-             ANDROID_KABI_RESERVE(3);
-             ANDROID_KABI_RESERVE(4);
-             ANDROID_KABI_RESERVE(5);
-          +
-          +#ifdef CONFIG_SYSVIPC
-          +       ANDROID_KABI_USE(6, struct sysv_sem sysvsem);
-          +       _ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);
-          +#else
-             ANDROID_KABI_RESERVE(6);
-             ANDROID_KABI_RESERVE(7);
-             ANDROID_KABI_RESERVE(8);
-          +#endif
-          PATCH_EOF
+          path = "include/linux/sched.h"
+          src = open(path, encoding="utf-8").read()
 
-          if patch -p1 --fuzz=3 -i /tmp/sysvipc_kabi.patch; then
+          start = src.find("struct task_struct {")
+          if start < 0:
+              sys.exit("struct task_struct tidak ditemukan")
+          head, body = src[:start], src[start:]
+
+          body, n_sem = re.subn(r"^[ \t]*struct sysv_sem[ \t]+sysvsem;[ \t]*\n", "", body, count=1, flags=re.M)
+          body, n_shm = re.subn(r"^[ \t]*struct sysv_shm[ \t]+sysvshm;[ \t]*\n", "", body, count=1, flags=re.M)
+
+          reserve = re.compile(
+              r"^[ \t]*ANDROID_KABI_RESERVE\(6\);[ \t]*\n"
+              r"[ \t]*ANDROID_KABI_RESERVE\(7\);[ \t]*\n"
+              r"[ \t]*ANDROID_KABI_RESERVE\(8\);[ \t]*\n",
+              re.M,
+          )
+          new_block = (
+              "#ifdef CONFIG_SYSVIPC\n"
+              "\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n"
+              "\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n"
+              "#else\n"
+              "\tANDROID_KABI_RESERVE(6);\n"
+              "\tANDROID_KABI_RESERVE(7);\n"
+              "\tANDROID_KABI_RESERVE(8);\n"
+              "#endif\n"
+          )
+          body, n_rsv = reserve.subn(lambda m: new_block, body, count=1)
+
+          if (n_sem, n_shm, n_rsv) != (1, 1, 1):
+              sys.exit("pola tidak cocok: sem=%d shm=%d reserve=%d" % (n_sem, n_shm, n_rsv))
+
+          open(path, "w", encoding="utf-8").write(head + body)
+          print("sched.h dipatch: sysvsem/sysvshm -> slot KABI 6-8")
+          PY
+          then
             echo "SYSVIPC kABI patch applied."
           else
             echo "WARNING: patch gagal -> matikan CONFIG_SYSVIPC (kABI-safe)"
@@ -136,18 +148,21 @@ jobs:
           CB="${CLANG_BIN}"
           export PATH="${CB}:${PATH}"
 
-          MAKE_FLAGS="-j$(nproc) O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            LD=${CB}/ld.lld AR=${CB}/llvm-ar NM=${CB}/llvm-nm \
-            OBJCOPY=${CB}/llvm-objcopy OBJDUMP=${CB}/llvm-objdump STRIP=${CB}/llvm-strip \
-            KCFLAGS=-Wno-default-const-init-var-unsafe -march=armv9.2-a+crypto+dotprod \
-            KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=gki-ci"
+          # Array supaya KCFLAGS yang berisi spasi tidak terpecah jadi argumen make terpisah
+          MAKE_FLAGS=(
+            -j"$(nproc)" O=out ARCH=arm64 CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-
+            LD="${CB}/ld.lld" AR="${CB}/llvm-ar" NM="${CB}/llvm-nm"
+            OBJCOPY="${CB}/llvm-objcopy" OBJDUMP="${CB}/llvm-objdump" STRIP="${CB}/llvm-strip"
+            KCFLAGS="-Wno-default-const-init-var-unsafe -march=armv9.2-a+crypto+dotprod"
+            KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=gki-ci
+          )
 
           echo "Running make gki_defconfig..."
-          make ${MAKE_FLAGS} gki_defconfig 2>&1 | tee "${OUT_DIST}/build.log"
+          make "${MAKE_FLAGS[@]}" gki_defconfig 2>&1 | tee "${OUT_DIST}/build.log"
 
           echo "Running make Image Image.gz dtbs..."
-          make ${MAKE_FLAGS} Image Image.gz dtbs 2>&1 | tee -a "${OUT_DIST}/build.log"
+          make "${MAKE_FLAGS[@]}" Image Image.gz dtbs 2>&1 | tee -a "${OUT_DIST}/build.log"
 
       - name: Verify & Upload Artifacts
         run: |
