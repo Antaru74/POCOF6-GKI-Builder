@@ -1,55 +1,62 @@
-name: Build Pure GKI 6.1 (kABI-Safe for Peridot)
+name: Build Latest GKI 6.1 (Peridot kABI-Safe)
 
 on:
-  workflow_dispatch: # Memungkinkan trigger manual dari tab Actions
+  workflow_dispatch:
   schedule:
-    - cron: '0 0 * * 0' # Opsional: Build otomatis setiap minggu (Minggu tengah malam)
+    - cron: '0 0 * * 1' # Build otomatis setiap Senin pagi
 
 jobs:
-  build-gki:
-    name: Build GKI 6.1 from Google Source
+  build-latest:
+    name: Build Latest GKI 6.1 (Auto-Update)
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      actions: write
+    env:
+      # Toolchain pinned (Neutron Clang 23 - paling stabil untuk 6.1)
+      NEUTRON_TAG:   "30062026"
+      NEUTRON_URL:   "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/30062026/neutron-clang-30062026.tar.zst"
+      NEUTRON_SHA256:"b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
+      CLANG_DIR: "${{ github.workspace }}/clang"
+      KERNEL_DIR: "${{ github.workspace }}/common"
+      OUT_DIST: "${{ github.workspace }}/dist"
 
     steps:
-      - name: Checkout Builder Repo
-        uses: actions/checkout@v4
-
-      - name: Install Build Dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            bc \
-            bison \
-            flex \
-            libssl-dev \
-            build-essential \
-            zstd \
-            libelf-dev \
-            curl \
-            git
+          sudo apt-get install -y git curl zstd tar bzip2 ca-certificates \
+            bc bison flex libssl-dev libelf-dev ccache patch
+          mkdir -p "${OUT_DIST}"
 
-      - name: Clone Official Google GKI 6.1
+      - name: Setup Neutron Clang 23
         run: |
-          echo "📥 Cloning official Google android14-6.1 branch..."
-          # Shallow clone untuk menghemat waktu dan ruang
-          git clone --depth 1 --branch android14-6.1 https://android.googlesource.com/kernel/common kernel-common
-          cd kernel-common
+          set -euo pipefail
+          rm -rf "${CLANG_DIR}"; mkdir -p "${CLANG_DIR}"
+          cd "${CLANG_DIR}"
+          curl -fsSL --retry 3 -o clang.tar.zst "${NEUTRON_URL}"
+          echo "${NEUTRON_SHA256}  clang.tar.zst" | sha256sum -c -
+          tar -I zstd -xf clang.tar.zst && rm -f clang.tar.zst
+          export PATH="${CLANG_DIR}/bin:${PATH}"
+          echo "Clang version:"
+          clang --version | head -n 2
 
-      - name: Inject kABI-Safe Config Fragment (Heredoc)
+      - name: Clone Latest Google ACK android14-6.1
         run: |
-          cd kernel-common
-          mkdir -p configs
-          
-          # Membuat fragment config yang aman untuk Poco F6 (peridot)
-          cat << 'EOF' > configs/peridot_kabi_safe.fragment
-          # ==========================================
-          # Peridot kABI-Safe Fragment (Flavenz Style)
-          # ==========================================
-          
-          # 1. Enable Safe Namespace & Container Support (Droidspaces/Magisk safe)
+          set -euo pipefail
+          # Clone branch terbaru secara langsung (shallow clone untuk kecepatan)
+          git clone --depth 1 -b android14-6.1 "https://android.googlesource.com/kernel/common" "${KERNEL_DIR}"
+          cd "${KERNEL_DIR}"
+          echo "Latest commit: $(git rev-parse --short HEAD)"
+          echo "Kernel Version: $(grep '^VERSION' Makefile | head -1).$(grep '^PATCHLEVEL' Makefile | head -1).$(grep '^SUBLEVEL' Makefile | head -1)"
+
+      - name: Inject kABI-safe fragment & SYSVIPC Patch (HEREDOC)
+        run: |
+          set -uo pipefail
+          cd "${KERNEL_DIR}"
+          DEFCONFIG="arch/arm64/configs/gki_defconfig"
+
+          # 1. Append fragment kABI-safe
+          cat << 'FRAG_EOF' >> "${DEFCONFIG}"
+
+          # ===== Peridot Latest kABI-safe fragment =====
           CONFIG_SYSVIPC=y
           CONFIG_PID_NS=y
           CONFIG_IPC_NS=y
@@ -61,71 +68,112 @@ jobs:
           CONFIG_DEVTMPFS_MOUNT=y
           CONFIG_TMPFS_POSIX_ACL=y
           CONFIG_TMPFS_XATTR=y
-          
-          # 2. Enable ThinLTO & Symbols (Optimization & Debugging)
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NETFILTER_XT_MATCH_CONNBYTES=y
+          CONFIG_MACVLAN=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
           CONFIG_LTO=y
           CONFIG_LTO_CLANG=y
           CONFIG_LTO_CLANG_THIN=y
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
-          
-          # 3. HARD-BLOCKED: Prevent kABI breakage & Bootloops on SM8635
-          # Mengubah layout ini akan merusak kompatibilitas dengan vendor_dlkm Xiaomi
-          # CONFIG_CFS_BANDWIDTH is not set
-          # CONFIG_CGROUP_PIDS is not set
-          # CONFIG_CGROUP_DEVICE is not set
-          # CONFIG_BRIDGE_NETFILTER is not set
-          # CONFIG_NF_TABLES is not set
-          EOF
-          echo "✅ kABI-safe fragment created."
+          FRAG_EOF
+          echo "✅ Fragment appended."
 
-      - name: Create Custom GKI Build Config Wrapper (Heredoc)
-        run: |
-          cd kernel-common
-          
-          # Membuat build config kustom yang mewarisi GKI standar
-          cat << 'EOF' > build.config.peridot.gki
-          # Inherit standard GKI aarch64 config
-          source common/build.config.gki.aarch64
-
-          # Inject our custom fragment after defconfig is generated
-          POST_DEFCONFIG_CMDS="check_defconfig && merge_peridot_fragment"
-
-          merge_peridot_fragment() {
-            echo "🔧 Merging peridot_kabi_safe.fragment into .config..."
-            ./scripts/kconfig/merge_config.sh -m -O ${OUT_DIR} ${OUT_DIR}/.config ${KERNEL_DIR}/configs/peridot_kabi_safe.fragment
-          }
-          EOF
-          echo "✅ Custom build config wrapper created."
-
-      - name: Build Kernel
-        run: |
-          cd kernel-common
-          echo "🚀 Starting Pure GKI 6.1 Build..."
-          # Menggunakan build script resmi Android untuk menjamin KMI & toolchain yang benar
-          BUILD_CONFIG=build.config.peridot.gki \
-          SKIP_MRPROPER=1 \
-          ./build/build.sh
-
-      - name: Verify Build Output
-        run: |
-          cd kernel-common
-          echo "📂 Checking build artifacts..."
-          ls -lh out/android14-6.1/dist/
-          
-          if [ ! -f out/android14-6.1/dist/Image.gz ]; then
-            echo "❌ Build failed: Image.gz not found!"
-            exit 1
+          # 2. Suppress Clang 23 warnings
+          if ! grep -q 'default-const-init-var-unsafe' scripts/Makefile.extrawarn; then
+            printf '%s\n' \
+              '' \
+              'ifdef CONFIG_CC_IS_CLANG' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, default-const-init-var-unsafe)' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, default-const-init-field-unsafe)' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, uninitialized-const-pointer)' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, enum-enum-conversion)' \
+              'endif' >> scripts/Makefile.extrawarn
           fi
-          echo "✅ Build successful!"
+
+          # 3. Apply SYSVIPC kABI Patch (dengan fallback aman)
+          cat << 'PATCH_EOF' > /tmp/sysvipc_kabi.patch
+          --- a/include/linux/sched.h
+          +++ b/include/linux/sched.h
+          @@ -1074,8 +1074,8 @@ struct task_struct {
+             struct nameidata              *nameidata;
+
+           #ifdef CONFIG_SYSVIPC
+          -       struct sysv_sem                   sysvsem;
+          -       struct sysv_shm                   sysvshm;
+          +       // struct sysv_sem                 sysvsem;
+          +       // struct sysv_shm                 sysvshm;
+           #endif
+           #ifdef CONFIG_DETECT_HUNG_TASK
+             unsigned long                     last_switch_count;
+          @@ -1513,9 +1513,15 @@ struct task_struct {
+             ANDROID_KABI_RESERVE(3);
+             ANDROID_KABI_RESERVE(4);
+             ANDROID_KABI_RESERVE(5);
+          +
+          +#ifdef CONFIG_SYSVIPC
+          +       ANDROID_KABI_USE(6, struct sysv_sem sysvsem);
+          +       _ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);
+          +#else
+             ANDROID_KABI_RESERVE(6);
+             ANDROID_KABI_RESERVE(7);
+             ANDROID_KABI_RESERVE(8);
+          +#endif
+          PATCH_EOF
+
+          # Coba apply patch. Jika gagal (karena perubahan struktur di 6.1.192+), matikan SYSVIPC demi keamanan kABI.
+          if patch -p1 --fuzz=3 -i /tmp/sysvipc_kabi.patch; then
+            echo "✅ SYSVIPC kABI patch applied successfully."
+          else
+            echo "⚠️ WARNING: SYSVIPC patch FAILED to apply on this kernel version!"
+            echo "⚠️ Matikan CONFIG_SYSVIPC untuk mencegah kABI corruption / bootloop."
+            sed -i 's/^CONFIG_SYSVIPC=y/# CONFIG_SYSVIPC is not set/g' "${DEFCONFIG}"
+          fi
+
+      - name: Build Kernel (Make + Neutron Clang)
+        run: |
+          set -euo pipefail
+          cd "${KERNEL_DIR}"
+          export PATH="${CLANG_DIR}/bin:${PATH}"
+          CB="${CLANG_DIR}/bin"
+          
+          MAKE_FLAGS="-j$(nproc) O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            LD=${CB}/ld.lld AR=${CB}/llvm-ar NM=${CB}/llvm-nm \
+            OBJCOPY=${CB}/llvm-objcopy OBJDUMP=${CB}/llvm-objdump STRIP=${CB}/llvm-strip \
+            KCFLAGS=-Wno-default-const-init-var-unsafe -march=armv9.2-a+crypto+dotprod \
+            KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=gki-ci"
+            
+          echo "🔨 Running make gki_defconfig..."
+          make ${MAKE_FLAGS} gki_defconfig 2>&1 | tee "${OUT_DIST}/build.log"
+          
+          echo "🔨 Running make Image Image.gz dtbs..."
+          make ${MAKE_FLAGS} Image Image.gz dtbs 2>&1 | tee -a "${OUT_DIST}/build.log"
+
+      - name: Verify & Upload Artifacts
+        run: |
+          set -uo pipefail
+          cd "${KERNEL_DIR}"
+          IMG="out/arch/arm64/boot/Image"
+          [ -s "${IMG}" ] || { echo "❌ Build gagal: Image tidak ditemukan!"; exit 1; }
+          
+          # Tampilkan versi kernel yang berhasil di-build
+          echo "🏆 Build Success!"
+          echo "📦 Kernel Banner:"
+          strings "${IMG}" | grep '^Linux version' | head -n 1 | tee "${OUT_DIST}/banner.txt"
+          
+          cp out/.config "${OUT_DIST}/config.txt"
 
       - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PocoF6-PureGKI6.1-Image-${{ github.run_number }}
+          name: Peridot-Latest-GKI6.1-Image-${{ github.run_number }}
           path: |
-            kernel-common/out/android14-6.1/dist/Image
-            kernel-common/out/android14-6.1/dist/Image.gz
-            kernel-common/out/android14-6.1/dist/System.map
+            common/out/arch/arm64/boot/Image
+            common/out/arch/arm64/boot/Image.gz
+            dist/banner.txt
+            dist/config.txt
           retention-days: 30
           compression-level: 9
