@@ -8,12 +8,10 @@ on:
 jobs:
   build-latest:
     name: Build Latest GKI 6.1 (Auto-Update)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
-      NEUTRON_TAG: "30062026"
-      NEUTRON_URL: "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/30062026/neutron-clang-30062026.tar.zst"
+      NEUTRON_BUILD: "30062026"
       NEUTRON_SHA256: "b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
-      CLANG_DIR: "${{ github.workspace }}/clang"
       KERNEL_DIR: "${{ github.workspace }}/common"
       OUT_DIST: "${{ github.workspace }}/dist"
 
@@ -26,21 +24,42 @@ jobs:
             bc bison flex libssl-dev libelf-dev ccache patch python3
           mkdir -p "${OUT_DIST}"
 
-      - name: Setup Neutron Clang 23
+      - name: Cache Neutron clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/clang
+          key: neutron-clang-${{ env.NEUTRON_BUILD }}-${{ env.NEUTRON_SHA256 }}
+
+      - name: Download Neutron clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          rm -rf "${CLANG_DIR}"; mkdir -p "${CLANG_DIR}"
-          cd "${CLANG_DIR}"
-          curl -fsSL --retry 3 -o clang.tar.zst "${NEUTRON_URL}"
-          echo "${NEUTRON_SHA256}  clang.tar.zst" | sha256sum -c -
-          tar -I zstd -xf clang.tar.zst && rm -f clang.tar.zst
-          # Auto-locate bin/ (Neutron bisa extract ke subfolder; clang bisa berupa symlink)
-          CP="$(find "${CLANG_DIR}" -path '*/bin/clang' \( -type f -o -type l \) | sed -n 1p)"
-          if [ -z "${CP}" ]; then echo "clang tidak ditemukan"; ls -R "${CLANG_DIR}" | sed -n 1,40p; exit 1; fi
-          CB="$(dirname "${CP}")"
-          echo "CLANG_BIN=${CB}" >> "${GITHUB_ENV}"
-          echo "clang bin: ${CB}"
-          "${CB}/clang" --version | sed -n 1,2p
+          URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${NEUTRON_BUILD}/neutron-clang-${NEUTRON_BUILD}.tar.zst"
+          FILE="$RUNNER_TEMP/neutron-clang.tar.zst"
+          DEST="$HOME/toolchains/clang"
+
+          curl -fL --retry 3 --retry-delay 5 -o "$FILE" "$URL"
+          echo "${NEUTRON_SHA256}  ${FILE}" | sha256sum -c -
+
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          zstd -dc "$FILE" | tar -x -C "$DEST"
+          rm -f "$FILE"
+
+      - name: Locate clang
+        run: |
+          set -euo pipefail
+          # bin/ bisa ada di root arsip atau di dalam 1 subfolder, cari otomatis
+          CLANG_BIN="$(find "$HOME/toolchains/clang" -maxdepth 3 -path '*/bin/clang' | head -n 1)"
+          if [ -z "$CLANG_BIN" ]; then
+            echo "::error::bin/clang tidak ditemukan di arsip Neutron"
+            exit 1
+          fi
+          BIN_DIR="$(dirname "$CLANG_BIN")"
+          echo "CLANG_BIN_DIR=$BIN_DIR" >> "$GITHUB_ENV"
+          "$CLANG_BIN" --version | head -n 3
+          ls "$BIN_DIR" | grep -E '^(ld\.lld|llvm-ar|llvm-nm|llvm-objcopy|llvm-strip)$' || true
 
       - name: Clone Latest Google ACK android14-6.1
         run: |
@@ -145,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "${KERNEL_DIR}"
-          CB="${CLANG_BIN}"
+          CB="${CLANG_BIN_DIR}"
           export PATH="${CB}:${PATH}"
 
           # Array supaya KCFLAGS yang berisi spasi tidak terpecah jadi argumen make terpisah
